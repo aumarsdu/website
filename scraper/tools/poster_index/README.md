@@ -23,7 +23,7 @@ corpus(供应商原字段)/posterPath/posterVariant(processed|raw)/posterSha256/
 posterCandidates/sourceFile/crawledAt。
 
 细分方向（D1-D8）：`subject`（由 direction 推出）、`subjectOriginal`（供应商原口径）、
-`subjectSource`（label|title|corpus|override）、`direction`/`directionSecondary`
+`subjectSource`（label|title|corpus|override|approved_label_map）、`direction`/`directionSecondary`
 （受控词表）、`directionBasis{source,keyword,rawLabel}`。
 
 format 四值：小组科研|班课科研|1V1|其他（RA 类=其他，军亮 2026-09-29）。
@@ -46,6 +46,10 @@ format 四值：小组科研|班课科研|1V1|其他（RA 类=其他，军亮 20
 
 ## 维护注意
 
+- 有原始学科标签但标签未命中时，直接判为「待确认」，不再使用标题或正文兜底。仅无标签时可走标题/正文判定。
+- ESG 自动映射为「管理与商业分析」，出处为 `approved_label_map`；`override` 仅表示 `<供应商>:<recordId>` 人工覆盖，裸标签键会报错并列出。合并时已在允许词表内且非「待确认」的旧行完整保留，包括出处与关键词。
+- `index`、`merge-release` 遇到不完整输入默认非 0 退出，在 stderr 列出缺失路径；仅显式 `--allow-incomplete` 可继续，stdout、索引与报告均标记 `INCOMPLETE`。
+- `merge-release` 按供应商输出 `<供应商>.review_items.json`、`<供应商>.direction_suggestions.json`、`<供应商>.merge_report.json`；同名无供应商前缀文件聚合全部供应商清单。文件锁保护生成过程，临时目录完成后原子交换整目录，单家重跑保留其他供应商文件；候选 JSON 权限为 `0644`。
 - 集思新课题 projectType 回填链：清单 → raw.types → typeId 反推（歧义进待确认）；
 - HIREP 用 `pageIndex`、固定 pageSize=200；重复页停止，不自动改用大页请求；
 - 中科同名课题多次抓取（uuid 是记录标识），去重键=标题；
@@ -70,3 +74,16 @@ task_runs/20261013-index-posters 独立副本的改进（增量批次自动发�
 中科 raw.startTime 日期优先、--output-dir 门控、update_indexes 晋升流水线）
 已于 2026-10-23 回并入本工具，副本保留于 scraper/task_runs/ 作历史记录。
 验收：重建候选与正式索引逐条一致 + 两套测试（39+5）全绿。
+
+
+## 2026-11-07：2026-11-05 批次新增 178 条接入
+
+本次仅追加 HIREP 78、中科浩博 50、集思未来 50，共 178 个稳定 ID；正式索引总数分别为 2936、2492、1889，合计 7317。7139 条历史记录的所有字段及海报路径保持原值，无历史修改、移除或路径回退。同标题新 ID 分别保留，不能用旧标题去重策略合并新期次。
+
+本批 178 张海报验收通过：174 张复用经哈希核验的前序证据，4 张修复后复验。H041/J048 各使用 1 次生成素材，再按有限遮罩本地合成；属于装饰背景重建，不是隐藏原场景的精确恢复。原图和两个 overrides 文件保持原样。此结论只覆盖本批，不关闭历史缺海报、日期/期次绑定等例外。
+
+主日期缺失 74 条（HIREP 31、集思 43）保持 null；104 条非空主日期与原海报一致。114 条同标题新 ID、4 条同标题同首课日期的不同产品组合、43 条首课与讲座阶段日期差异，均保留逐条依据。集思 41 个跨站重复 ID 合并来源，不重复入库；只接纳有完成回执的选定批次。
+
+本批使用独立入口 `/Users/liujunliang/Workspace/knowledge-legacy/scraper/task_runs/20261107-supplier-release/`：`build_release.py` 生成候选；`publish_release.py` 默认只读验证，发布须绑定独立审查批准的 manifest SHA-256。原 `tools/update_indexes.py` 绑定 20261013 批次和旧数量条件，不能直接发布本批。独立入口保留旧记录全部字段；原索引器的历史标题去重约定不适用于本批新 ID。
+
+差异、新增清单、逐图验收、生成次数、备份及正式回读分别见该目录的 `candidate-diff.json`、`new-records-candidate.csv`、`poster-acceptance.json`、`generated-repair/generation-ledger.json`、`backups/` 和 `formal-readback.json`。只有成功回读回执 status=completed 才表示正式接入。备份后逐文件原子替换，六文件不具跨文件整体原子性；异常回滚经过故障注入，断电/强制终止恢复未实测。

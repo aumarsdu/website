@@ -36,10 +36,10 @@ class MatchingOrderTest(unittest.TestCase):
         self.assertEqual(r["direction"], "人工智能与机器学习")  # D6: 行序优先
         self.assertEqual(r["directionSecondary"], "管理与商业分析")
 
-    def test_title_fallback_when_label_misses(self):
+    def test_unmapped_label_blocks_title_fallback(self):
         r = direction.classify("某个稀奇古怪的标签：深度学习在金融中的应用")
-        self.assertEqual(r["directionBasis"]["source"], "title")
-        self.assertEqual(r["direction"], "人工智能与机器学习")
+        self.assertEqual(r["directionBasis"]["source"], "label")
+        self.assertEqual(r["direction"], "待确认")
 
 
 class AbbreviationTest(unittest.TestCase):
@@ -58,12 +58,12 @@ class AbbreviationTest(unittest.TestCase):
 
 
 class CorpusFallbackTest(unittest.TestCase):
-    def test_corpus_frequency(self):
+    def test_unmapped_label_blocks_corpus_fallback(self):
         title = "跨界项目：从零到一"  # 标签与标题均无命中
         corpus = "本课题聚焦金融风险管理、投资组合与金融市场，涉及金融工程与量化投资。"
         r = direction.classify(title, corpus=corpus)
-        self.assertEqual(r["directionBasis"]["source"], "corpus")
-        self.assertEqual(r["direction"], "金融与投资")
+        self.assertEqual(r["directionBasis"]["source"], "label")
+        self.assertEqual(r["direction"], "待确认")
 
     def test_corpus_min_hits(self):
         r = direction.classify("跨界项目：从零到一", corpus="简单介绍")
@@ -84,9 +84,9 @@ class OverrideTest(unittest.TestCase):
         self.assertEqual(r["subject"], "人文社科")
         self.assertEqual(r["directionBasis"]["source"], "override")
 
-    def test_invalid_override_ignored(self):
-        r = direction.classify("金融工程专题：期权", override_key="X:1", overrides={"X:1": "不存在的方向"})
-        self.assertEqual(r["direction"], "金融与投资")
+    def test_invalid_override_rejected(self):
+        with self.assertRaises(ValueError):
+            direction.classify("金融工程专题：期权", override_key="X:1", overrides={"X:1": "不存在的方向"})
 
 
 class ReservedTest(unittest.TestCase):

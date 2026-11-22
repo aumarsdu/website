@@ -177,7 +177,13 @@ def build(root: Path = ROOT) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         ))
 
     # ---- 中方课题：无学科字段，全量打标 ----
-    zhongfang = _load_records(NEW_PROCESSED, ("uuid", "id"))
+    # 此历史批次本地缺失；不得以空批次冒充全量成功。合并发布保留旧 items。
+    missing_inputs = []
+    if NEW_PROCESSED.is_file():
+        zhongfang = _load_records(NEW_PROCESSED, ("uuid", "id"))
+    else:
+        missing_inputs.append(str(NEW_PROCESSED))
+        zhongfang = []
     zhong_posters = _poster_stem_map(POSTER_ZHONGFANG)
     known_norm = {norm_title(str(r.get("title") or "").strip()) for r in zhongfang}
     for record in zhongfang:
@@ -237,6 +243,8 @@ def build(root: Path = ROOT) -> tuple[list[dict[str, Any]], dict[str, Any]]:
             orphan_posters.extend(str(p) for p in files)
 
     report = {
+        "input_complete": not missing_inputs,
+        "missing_inputs": missing_inputs,
         "total_courses": len(shuang) + len(zhongfang),
         "posters_found": len(items),
         "missing_poster_count": len(missing_posters),

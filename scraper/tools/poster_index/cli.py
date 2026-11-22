@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import common, direction, hirep, jisi, zhongke
+from . import common, direction, hirep, jisi, release, zhongke
 
 SUPPLIERS = {"集思未来": jisi, "HIREP": hirep, "中科浩博": zhongke}
 
@@ -17,14 +17,22 @@ def cmd_index(args: argparse.Namespace) -> int:
     if args.output_dir:
         common.OUTPUT_DIR = Path(args.output_dir).expanduser().resolve()
     names = list(SUPPLIERS) if args.supplier == "all" else [args.supplier]
+    common.candidate_directory(common.OUTPUT_DIR)
+    builds = []
     for name in names:
         module = SUPPLIERS.get(name)
         if module is None:
             print(f"未知供应商: {name}", file=sys.stderr)
             return 2
         items, report = module.build()
+        report = common.check_input_report(name, report, allow_incomplete=args.allow_incomplete)
+        builds.append((name, items, report))
+    for name, items, report in builds:
         index_path, report_path = common.write_index_and_report(name, items, report)
         print(json.dumps({
+            "status": report["status"],
+            "input_complete": report["input_complete"],
+            "missing_inputs": report.get("missing_inputs", []),
             "supplier": name,
             "index": str(index_path),
             "report": str(report_path),
@@ -76,6 +84,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--supplier", choices=[*SUPPLIERS, "all"], required=True)
     p_index.add_argument("--output-dir", default=Path(__file__).resolve().parents[1] / "candidates",
                         help="Candidate directory; index never defaults to overwriting formal indexes")
+    p_index.add_argument('--allow-incomplete', action='store_true', help='显式允许缺失输入，输出标记 INCOMPLETE')
+
+    p_merge = sub.add_parser('merge-release', help='旧 items + 新增，保留历史海报映射，只写候选')
+    p_merge.add_argument('--supplier', choices=[*SUPPLIERS, 'all'], default='all')
+    p_merge.add_argument('--formal-dir', type=Path, default=common.FORMAL_DIR)
+    p_merge.add_argument('--output-dir', type=Path, default=release.DEFAULT_CANDIDATE)
+    p_merge.add_argument('--incoming-dir', type=Path, help='读取已生成本地新增索引；省略则调用本地生成器')
+    p_merge.add_argument('--contract', type=Path, default=release.DEFAULT_CONTRACT)
+    p_merge.add_argument('--allow-incomplete', action='store_true', help='显式允许缺失输入，输出标记 INCOMPLETE')
 
     p_find = sub.add_parser("find", help="按条件列出课题")
     p_find.add_argument("--supplier", choices=[*SUPPLIERS, "all"], required=True)
@@ -91,11 +108,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except common.IncompleteInputError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "index":
         return cmd_index(args)
     if args.command == "find":
         return cmd_find(args)
+    if args.command == 'merge-release':
+        modules = SUPPLIERS if args.supplier == 'all' else {args.supplier: SUPPLIERS[args.supplier]}
+        report = release.generate(modules, formal_dir=args.formal_dir, output_dir=args.output_dir,
+                                  incoming_dir=args.incoming_dir, contract=args.contract,
+                                  allow_incomplete=args.allow_incomplete)
+        print(json.dumps({'candidate_dir': report['candidate_dir'],
+                          'status': report['status'], 'input_complete': report['input_complete'],
+                          'missing_inputs': report['missing_inputs'],
+                          'validation': report['contract_validation']}, ensure_ascii=False))
+        return 0
     return 2
 
 

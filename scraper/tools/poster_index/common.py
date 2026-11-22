@@ -10,12 +10,14 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 SCRAPER_ROOT = Path("/Users/liujunliang/Workspace/knowledge-legacy/scraper")
-OUTPUT_DIR = Path.home() / "Workspace" / "_private-tasks" / "xhs-cover-gen" / "posters"
+FORMAL_DIR = Path.home() / "Workspace" / "_private-tasks" / "xhs-cover-gen" / "posters"
+OUTPUT_DIR = FORMAL_DIR
 
 SUBJECTS = ("计算机与人工智能", "理工科", "金融商科", "人文社科", "其他")
 # 授课形式（索引修正需求 §2，军亮 2026-09-29 确认四值）
@@ -159,8 +161,8 @@ def build_item(**fields: Any) -> dict[str, Any]:
     if item["subject"] not in SUBJECTS:
         raise IndexItemError(f"item {item['recordId']}: subject {item['subject']!r} not in enum")
     # D1: subjectSource = direction 判定来源
-    if item["subjectSource"] not in ("label", "title", "corpus", "override"):
-        raise IndexItemError(f"item {item['recordId']}: subjectSource must be label|title|corpus|override")
+    if item["subjectSource"] not in ("label", "title", "corpus", "override", "approved_label_map"):
+        raise IndexItemError(f"item {item['recordId']}: invalid subjectSource")
     from .direction import allowed_directions
     if item["direction"] not in allowed_directions():
         raise IndexItemError(f"item {item['recordId']}: direction {item['direction']!r} not in taxonomy")
@@ -177,18 +179,64 @@ def build_item(**fields: Any) -> dict[str, Any]:
     return item
 
 
+def candidate_directory(path: Path, *, formal_dir: Path = FORMAL_DIR) -> Path:
+    """Refuse formal paths, ancestors and aliases before any write."""
+    path, formal = path.expanduser().resolve(), formal_dir.expanduser().resolve()
+    def same_directory(a: Path, b: Path) -> bool:
+        if a == b:
+            return True
+        try:
+            # samefile uses (st_dev, st_ino), including case-insensitive aliases.
+            return os.path.samefile(a, b)
+        except FileNotFoundError:
+            return False
+
+    if (any(same_directory(path, ancestor) for ancestor in (formal, *formal.parents)) or
+            any(same_directory(formal, ancestor) for ancestor in (path, *path.parents))):
+        raise ValueError(f"正式索引目录只读，拒绝输出: {path}")
+    return path
+
+
+class IncompleteInputError(ValueError):
+    """A builder explicitly reported missing input; opt-in is required."""
+
+
+def check_input_report(supplier: str, report: dict[str, Any], *, allow_incomplete: bool) -> dict[str, Any]:
+    report = dict(report)
+    complete = (report.get("input_complete", True) is not False and
+                report.get("status") != "INCOMPLETE" and not report.get("missing_inputs"))
+    report.update(input_complete=complete, status="COMPLETE" if complete else "INCOMPLETE")
+    if not complete and not allow_incomplete:
+        missing = report.get("missing_inputs") or ["未列明的输入（input_complete=False）"]
+        raise IncompleteInputError(f"{supplier}: INCOMPLETE，缺少输入: {', '.join(missing)}；"
+                                   "仅可显式传 --allow-incomplete 继续")
+    return report
+
+
 def write_index_and_report(supplier: str, items: list[dict[str, Any]], report: dict[str, Any]) -> tuple[Path, Path]:
     """Atomic-write <供应商>.index.json / .report.json (tmp + os.replace)."""
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output = candidate_directory(OUTPUT_DIR)
+    output.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    index_doc = {"supplier": supplier, "generatedAt": now, "items": items}
+    index_doc = {"schemaVersion": 1, "supplier": supplier, "generatedAt": now, "items": items,
+                 "input_complete": report.get("input_complete", True),
+                 "status": report.get("status", "COMPLETE"),
+                 "missing_inputs": report.get("missing_inputs", [])}
     report_doc = {**report, "supplier": supplier, "generatedAt": now}
     paths = []
     for name, doc in ((f"{supplier}.index.json", index_doc), (f"{supplier}.report.json", report_doc)):
-        target = OUTPUT_DIR / name
-        tmp = target.with_suffix(target.suffix + f".tmp{os.getpid()}")
-        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, target)
+        target = output / name
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=output,
+                                             prefix=target.name + '.', suffix='.tmp', delete=False) as fh:
+                tmp = Path(fh.name)
+                json.dump(doc, fh, ensure_ascii=False, indent=1)
+                os.fchmod(fh.fileno(), 0o644)
+            os.replace(tmp, target)
+        finally:
+            if tmp is not None and tmp.exists():
+                tmp.unlink()
         paths.append(target)
     return paths[0], paths[1]
 

@@ -20,6 +20,32 @@ TAXONOMY_PATH = Path(__file__).resolve().parent / "direction_taxonomy.json"
 DIRECTION_OVERRIDES_PATH = OUTPUT_DIR / "direction_overrides.json"
 CORPUS_HEAD = 200
 MIN_CORPUS_HITS = 2
+# 已获准的自动标签映射：ESG 为 D5；其余 21 条为军亮 2026-11-13 确认
+# （20261113_24标签方向映射_确认表_v1.md）。表外标签仍由 merge-release 隔离待确认。
+APPROVED_LABEL_MAP = {
+    "ESG": "管理与商业分析",
+    "传感和交互技术": "计算机科学与软件",
+    "慢性病": "生物医学与健康",
+    "传播与媒介研究": "传媒与数字媒体",
+    "体育科学": "数据科学与统计",
+    "国际经济与贸易": "经济学",
+    "食品科学与工程": "生物医学与健康",
+    "地理学": "能源环境与地球科学",
+    "学习科学": "教育与语言学",
+    "运动生理学": "生物医学与健康",
+    "短片拍摄": "艺术与设计",
+    "中国古文化": "文学历史与哲学",
+    "中企资本出海": "金融与投资",
+    "动物学": "生命科学与神经科学",
+    "水域生态系统研究": "能源环境与地球科学",
+    "全球失衡": "经济学",
+    "运动生理学理论与实践": "生物医学与健康",
+    "运动人体科学研究": "生物医学与健康",
+    "资本市场定价": "金融与投资",
+    "智慧城市与交通": "计算机科学与软件",
+    "政治科学方向---（亚裔美国人）种族视角下的政治研究": "社会学与公共政策",
+    "牛津大学英文系博士": "文学历史与哲学",
+}
 
 
 @lru_cache(maxsize=1)
@@ -127,14 +153,51 @@ def raw_label(title: str) -> str | None:
 def load_direction_overrides() -> dict[str, str]:
     if not DIRECTION_OVERRIDES_PATH.exists():
         return {}
-    try:
-        data = json.loads(DIRECTION_OVERRIDES_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    data = json.loads(DIRECTION_OVERRIDES_PATH.read_text(encoding="utf-8"))
     if isinstance(data, dict) and isinstance(data.get("overrides"), dict):
         data = data["overrides"]
-    allowed = set(allowed_directions())
-    return {k: v for k, v in data.items() if isinstance(v, str) and v in allowed}
+    if not isinstance(data, dict):
+        raise ValueError("direction_overrides.json 必须是映射对象")
+    validate_overrides(data)
+    return data
+
+
+def validate_overrides(overrides: dict[str, str]) -> None:
+    invalid_keys = [key for key in overrides if not isinstance(key, str) or
+                    not re.fullmatch(r"[^:\s]+:[^:\s]+", key)]
+    if invalid_keys:
+        raise ValueError(f"方向覆盖只接受 <供应商>:<recordId>，无效/裸标签键: {invalid_keys}")
+    for key, value in overrides.items():
+        if not isinstance(value, str) or value not in _allowed_set() or value == "待确认":
+            raise ValueError(f"无效方向覆盖: {key}")
+
+
+def validate_label_map(label_map: dict[str, str] | None = None) -> None:
+    """标签映射的值必须是受控词表内的正式方向，不得为「待确认」。"""
+    label_map = APPROVED_LABEL_MAP if label_map is None else label_map
+    invalid = [label for label, value in label_map.items()
+               if not isinstance(label, str) or not label.strip() or
+               not isinstance(value, str) or value not in _allowed_set() or value == "待确认"]
+    if invalid:
+        raise ValueError(f"无效标签映射: {invalid}")
+
+
+def explicit_direction(override_key: str | None, label: str | None,
+                       overrides: dict[str, str]) -> str | None:
+    validate_overrides(overrides)
+    validate_label_map()
+    if override_key is not None and override_key in overrides:
+        return overrides[override_key]
+    return APPROVED_LABEL_MAP.get(label)
+
+
+def explicit_source(override_key: str | None, overrides: dict[str, str]) -> str:
+    return "override" if override_key in overrides else "approved_label_map"
+
+
+def label_is_mapped(label: str | None) -> bool:
+    """Only the label itself can establish an automatic label mapping."""
+    return bool(label and _hits_in_text(label))
 
 
 def classify(
@@ -159,10 +222,10 @@ def classify(
             "subject": direction_subject(main["direction"]),
         }
 
-    if override_key and overrides.get(override_key) in _allowed_set():
-        d = overrides[override_key]
+    d = explicit_direction(override_key, label, overrides)
+    if d:
         return {"direction": d, "directionSecondary": None,
-                "directionBasis": {"source": "override", "keyword": None, "rawLabel": label},
+                "directionBasis": {"source": explicit_source(override_key, overrides), "keyword": None, "rawLabel": label},
                 "subject": direction_subject(d)}
 
     # 佐证与命中统一在标题文本内判定（避免标签拼接导致缩写双计，D4）
@@ -174,6 +237,10 @@ def classify(
         if label_only:
             kw = next(k for h in label_only for k in h["keywords"] if _kw_pattern(k).search(label))
             return basis("label", kw, label_only)
+        # W1: 未映射标签不得靠标题或正文猜方向，保留给人工确认。
+        return {"direction": "待确认", "directionSecondary": None,
+                "directionBasis": {"source": "label", "keyword": None, "rawLabel": label},
+                "subject": "其他"}
 
     # 第 2 步：整条标题
     if title_hits:
