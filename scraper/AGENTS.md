@@ -16,10 +16,13 @@
 3. **科研内容 AI 产线 (`hlp-supplier-marketing` / `research-note-qa`)**：基于母版事实（F 编号）生产合规营销图文、小红书笔记与公众号文章；
 4. **行业知识库官方核验 (`kb-verify`)**：对课题名称、师资、开课时间进行真实性核验与交叉比对。
 
-### 1.3 存储与 Git 边界
+### 1.3 存储与 Git 边界（热 / 温 / 冷三区治理）
 - **纯本地工作区，严禁 Git 同步大文件**：本目录属于本地专用工作区，已在父级 Git 仓库配置忽略。严禁将爬虫生成的素材（PDF、图片、视频、大 JSONL）纳入 Git 暂存或提交。
-- **历史 Git 归档已外置**：历史超大 Git 历史已移至外接存储：`/Volumes/外置存储/knowledge-legacy.git-archive-20261030`。
-- **冷数据归档规范**：过期批次、大型历史 task_runs（如 `task_runs/*/data/assets`）及全站快照必须通过校验归档至 `/Volumes/外置存储/scraper-archive/`，禁止在内置 SSD 长期堆积。
+- **历史 Git 归档已外置**：历史超大 Git 历史已移至外接存储：`/Volumes/外置存储/git-archives/`。
+- **热 / 温 / 冷三区红线**（外置归档清单见 `../ARCHIVE_INDEX.md`）：
+  1. **热区（本地常驻，目标 ≤ 60 GB）**：主力供应商最新交付与事实源（`HIREP/`、`中科/`、`集思未来/{output,poster}`、`tools/`、`research_facts/`、`db/`、近 14 天 `task_runs/`）；根目录固化 `.metadata_never_index` 阻断 Spotlight 索引。
+  2. **温区（本地压缩态）**：单次抓取超过 10,000 个原始 HTML/JSON 文件的 `raw/` 目录（如 `xdf/raw`），在解析入 `data/` 后必须通过 `tar + zstd` 压缩为 `.tar.zst` 归档，严禁十万级碎文件裸露堆积 Inode。
+  3. **冷区（`/Volumes/外置存储/scraper-archive/`）**：超过 14 天的已完成 `task_runs`、一次性历史重制批次、60 天未活跃的长尾供应商导出，均经 `rsync` + 文件数校验后归档外接盘并释放本地（每周由 `com.liujunliang.weekly-maintenance` 自动巡检滚动）。
 
 ---
 
@@ -43,6 +46,33 @@
 - **禁止无脑重复下载**：全局性/通用性文件（导师库、案例集、FAQ、课程安排通用说明）必须优先缓存至共享目录（如 `assets/_download_cache/` 或 `shared/`）；
 - **链接引用而非拷贝**：课题需要引用共享素材时，**必须使用硬链接 (`os.link`)** 或相对软链接，严禁使用 `shutil.copy` 产生物理重复副本；
 - **批次完成后巡检**：任何抓取或解压任务结束后，必须运行 `python3 tools/dedup_materials_hardlink.py` 执行单版本归一化闭环。
+
+### 2.4 唯一源的删除禁令（2026-12-10 新增）
+
+清理冗余时，**唯一源**不得进入任何可删除清单。判定唯一性不看文件名，看**代码有没有硬编码引用它**：
+
+1. **任何目录进入清理清单前，必须先跑引用检查**：
+
+   ```bash
+   cd /Users/liujunliang/Workspace/knowledge-legacy/scraper
+   python3 tools/check_cleanup_references.py            # 检查清单全部条目
+   python3 tools/check_cleanup_references.py --path <目录>   # 新增条目前先查这个路径
+   ```
+
+   退出码 `2` = 存在硬编码引用，该目录**不得**进入可删除清单，须先解除代码引用。
+   规则与判定标准见 [`docs/cleanup-dry-run-2026-09-26.md`](file:///Users/liujunliang/Workspace/knowledge-legacy/scraper/docs/cleanup-dry-run-2026-09-26.md) 的「Tier B 前置检查」。
+
+2. **备份必须覆盖输入，不只覆盖产物。** 冻结/灾备备份若只存索引产物（`index.json`、
+   `report.json`），源文件丢了就等于全丢。唯一源目录必须纳入备份范围。
+
+3. **重建源文件必须保留 `raw`。** 从索引反推源数据会丢 `raw`，导致依赖 `raw` 的字段
+   （如中方的开课日期取自 `raw.startTime`）**静默**丢失——不报错，只是变空。
+   重建后必须逐条确认 `raw` 及其关键子字段 100% 非空。
+
+> 现实教训：`中科/output_check_20260703/` 被当作「7 月核对副本」列入 Tier B 后整目录删除，
+> 中方课题 1141 条唯一源消失，只能重新采集；随后 11-23 的「重建」又从冻结索引反推，
+> 丢了 `raw`，使 1141 条开课日期静默变空、候选索引始终不予发布。复盘见
+> `~/Workspace/_private-tasks/xhs-cover-gen/posters/backups/20261210-zhongke-source-recollect/结论文档-中科源文件丢失与重采.md`。
 
 ---
 
@@ -84,8 +114,7 @@
   ```
 - **配置与规则**：修改方向词表见 `direction_taxonomy.json`；类型反推映射见 `typeid_map.json` 与 `format_map.json`；人工修正见 `direction_overrides.json`。
 
-### 4.2 素材库单版本去重维护 (`tools/dedup_materials_hardlink.py`)
-- **使用时机**：爬虫新采集入库后、批量解压后、或磁盘巡检时。
+### 4.2 素材库单版本去重维护 (`tools/dedup_materials_hardlink.py`)- **使用时机**：爬虫新采集入库后、批量解压后、或磁盘巡检时。
 - **运行命令**：
   ```bash
   python3 /Users/liujunliang/Workspace/knowledge-legacy/scraper/tools/dedup_materials_hardlink.py
@@ -96,6 +125,22 @@
 - `tools/update_indexes.py`：增量同步与更新总索引；
 - `tools/research_db_admin_server.py`：科研课题数据库本地管理后台与预览；
 - `research_facts/`：提炼科研事实库，供前端与营销脚本调用。
+
+### 4.4 海报质检
+- 科研项目海报的制作、返修、验收和复用统一引用[现行海报质检标准](docs/poster-quality-standard.md)。新标准下的通过状态必须有对应版本和图片哈希的逐张验收记录。
+
+### 4.5 清理清单准入检查 (`tools/check_cleanup_references.py`)
+- **用途**：任何目录进入[冗余数据清理清单](file:///Users/liujunliang/Workspace/knowledge-legacy/scraper/docs/cleanup-dry-run-2026-09-26.md)的可删除区之前，先确认代码没有硬编码引用它。
+- **运行命令**：
+  ```bash
+  cd /Users/liujunliang/Workspace/knowledge-legacy/scraper
+  python3 tools/check_cleanup_references.py              # 检查清单全部条目
+  python3 tools/check_cleanup_references.py --path <目录> # 新增条目前先查这个路径
+  python3 tools/check_cleanup_references.py --json        # 机器可读输出
+  ```
+- **退出码**：`0` = 未发现硬编码引用；`2` = 存在硬编码引用（禁止进入可删除清单）或唯一源缺失；`1` = 用法错误。
+- **判定**：把代码里的路径字面量按「该文件所属供应商作用域」解析成素材库内路径，再与候选路径比较；解析后落在候选目录内且真实存在 → BLOCK；落在候选目录内但文件已不存在 → WARN。
+- 同时兼作**唯一源在位巡检**：清单 Tier B-0 里的唯一源目录若缺失，退出码为 2。
 
 ---
 

@@ -53,6 +53,15 @@ format 四值：小组科研|班课科研|1V1|其他（RA 类=其他，军亮 20
 - 集思新课题 projectType 回填链：清单 → raw.types → typeId 反推（歧义进待确认）；
 - HIREP 用 `pageIndex`、固定 pageSize=200；重复页停止，不自动改用大页请求；
 - 中科同名课题多次抓取（uuid 是记录标识），去重键=标题；
+- **中方课题（研途有果）的输入源是唯一源，不得进入任何清理清单**：
+  `中科/output_check_20260703/new_projects/processed/new_projects.jsonl`
+  （`zhongke.py:18`）。它不在 `sou_crawler` 的常规产出路径上，主流程重建永远产不出它；
+  丢失只能重新采集。清单分类见 `docs/cleanup-dry-run-2026-09-26.md` Tier B-0。
+- **重建源文件必须保留 `raw`**：从索引反推源数据会丢 `raw`，而中方分支的开课日期只取
+  `raw.startTime`（`zhongke.py:207`），`raw` 缺失会让 1141 条 `schoolBegins` 静默变空、
+  候选被判不合格而不予发布。重建源文件（重采或修复）后必须逐条确认 `raw` 与
+  `raw.startTime` 100% 非空，验收清单见 `中科/docs/refresh-workflow.md` 的「源文件重建规范」。
+  **不得用索引反推的文件作为索引输入。**
 - 重建可重复（除 generatedAt）；本次索引测试 39 例、发布漂移与故障测试 5 例离线通过；数量以执行结果为准。
 
 ## 2026-10-13 修复与验收入口
