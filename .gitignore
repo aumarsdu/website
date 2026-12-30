@@ -141,3 +141,8 @@ scraper*/**/*.jsonl
 !scraper/tools/poster_index/direction_taxonomy.json
 !scraper/tools/poster_index/format_map.json
 !scraper/tools/poster_index/typeid_map.json
+
+# research_db 备份二进制制品（清单文本 MANIFEST.sha256 已入库，本体不入）
+scraper/db/research_db/goal_20260908_side/candidate_data/**/*.dump
+scraper/db/research_db/goal_20260908_side/candidate_data/**/*.tar.gz
+scraper/db/research_db/goal_20260908_side/candidate_data/**/*.tar
