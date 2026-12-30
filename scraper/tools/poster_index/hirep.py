@@ -17,6 +17,7 @@ ROOT = SCRAPER_ROOT / "HIREP"
 OCT_DIR = ROOT / "HIREP-海报处理-2026年10月1日以后"
 PROC_POSTER_DIR = ROOT / "HIREP-海报处理-2026年10月1日以后"
 SELECTION = ROOT / "HIREP-开课时间-2026年10月1日以后" / "poster_selection_manifest.json"
+FORMAL_INDEX = common.FORMAL_DIR / "HIREP.index.json"
 # 资产字段优先级：行业海报 > 主附件 > 课程横幅 > 缩略图
 FIELD_PRIORITY = ["industryPoster", "attachmentId", "courseBanner", "thumbnailId"]
 
@@ -59,6 +60,33 @@ def _load_selection() -> dict[str, dict[str, Any]]:
         if bid and bid not in by_bid:
             by_bid[bid] = entry
     return by_bid
+
+
+def _formal_processed_by_bid() -> dict[str, dict[str, str]]:
+    """bid -> formal 索引已验证的 processed 海报映射（仅文件在位且 sha 一致时由 build 沿用）。
+
+    部分课题的遮罩版只经 merge-release 历史映射进入 formal（如 accepted-20261025
+    交付），三级源（交付/selection/资产清单）均不覆盖——纯重建会让候选相对 formal
+    倒退选 raw（2026-12-30 HIREP 44 条倒退，对应 raw 海报.jpg 中 45/50 有可解码 QR）。
+    formal 为 raw 的记录不进入本映射，照常走源链以便未来新处理交付自动流入。
+    """
+    try:
+        data = json.loads(FORMAL_INDEX.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for item in data.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        # remediated_v4_accepted = v4 整改流程验收的指向，与 processed 同为已验证档
+        if item.get("posterVariant") not in {"processed", "remediated_v4_accepted"}:
+            continue
+        rid = str(item.get("recordId") or "")
+        path = str(item.get("posterPath") or "")
+        sha = str(item.get("posterSha256") or "")
+        if rid and path and sha and rid not in out:
+            out[rid] = {"path": path, "sha": sha}
+    return out
 
 
 def _asset_posters_by_bid() -> dict[str, list[Path]]:
@@ -114,11 +142,13 @@ def build(root: Path = ROOT) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     selection = _load_selection()
     assets = _asset_posters_by_bid()
     processed_by_bid = _processed_by_bid()
+    formal_processed = _formal_processed_by_bid()
 
     items: list[dict[str, Any]] = []
     missing_posters: list[str] = []
     subject_counts: dict[str, int] = {}
     variant_counts = {"processed": 0, "raw": 0}
+    formal_served = 0
     with_dates = future = 0
     today = date.today().isoformat()
 
@@ -135,8 +165,15 @@ def build(root: Path = ROOT) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
         candidates: list[Path] = []
         variant = "raw"
+        formal_poster = formal_processed.get(bid)
+        if formal_poster is not None:
+            fp = Path(formal_poster["path"])
+            if fp.is_file() and fp.stat().st_size > 0 and common.sha256_file(fp) == formal_poster["sha"]:
+                candidates = [fp]
+                variant = "processed"
+                formal_served += 1
         processed_copy = processed_by_bid.get(bid)
-        if processed_copy is not None:
+        if not candidates and processed_copy is not None:
             candidates = [processed_copy]
             variant = "processed"
         entry = selection.get(bid)
@@ -212,6 +249,7 @@ def build(root: Path = ROOT) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         "school_begins_future": future,
         "subject_distribution": subject_counts,
         "poster_variant_distribution": variant_counts,
+        "formal_map_served": formal_served,
         "selection_october_copied": len(selection),
         "october_delivery_exists": OCT_DIR.exists(),
         "format_distribution": common.format_distribution(items),
