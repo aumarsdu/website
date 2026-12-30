@@ -83,6 +83,11 @@ def _asset_posters_by_bid() -> dict[str, list[Path]]:
             if path.is_file() and path.stat().st_size > 0 and common.is_image(path):
                 by_bid.setdefault(bid, []).append(path)
                 processed = path.with_name(f"Finish_{path.name}")
+                if not processed.is_file():
+                    # 处理版可能以不同图片格式落位（如 raw 海报.jpg + 处理版 Finish_海报.png）
+                    variants = sorted(p for p in path.parent.glob(f"Finish_{path.stem}.*")
+                                      if common.is_image(p))
+                    processed = variants[0] if variants else processed
                 if processed.is_file() and processed not in by_bid[bid]:
                     by_bid[bid].append(processed)
     return by_bid
