@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -62,8 +63,17 @@ def _psql_base(database: str) -> list[str]:
     ]
 
 
+MAX_INLINE_SQL_BYTES = 100_000
+
+
 def psql(database: str, sql: str) -> subprocess.CompletedProcess[str]:
-    """Run SQL with ON_ERROR_STOP; any error raises."""
+    """Run SQL with ON_ERROR_STOP; any error raises.
+
+    Long scripts (batch imports) are fed on stdin (`-f -`): a single argv entry is
+    capped by ARG_MAX (1 MiB on macOS) and mapping-v2 batches exceed it. Callers that
+    rely on transaction semantics state BEGIN/COMMIT explicitly, so both paths agree."""
+    if len(sql.encode("utf-8")) > MAX_INLINE_SQL_BYTES:
+        return _run(_psql_base(database) + ["-f", "-"], input=sql)
     return _run(_psql_base(database) + ["-c", sql])
 
 
@@ -79,6 +89,16 @@ def is_running() -> bool:
         check=False,
     )
     return probe.returncode == 0
+
+
+def _server_env() -> dict[str, str]:
+    """launchd starts jobs without locale variables; PostgreSQL 16 then aborts with
+    "postmaster became multithreaded during startup" (HINT: Set the LC_ALL
+    environment variable). Keep whatever the caller set and default the rest."""
+    env = dict(os.environ)
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.setdefault("LC_ALL", "en_US.UTF-8")
+    return env
 
 
 def init_cluster() -> None:
@@ -98,7 +118,8 @@ def init_cluster() -> None:
                 "-E",
                 "UTF8",
                 "--no-instructions",
-            ]
+            ],
+            env=_server_env(),
         )
     _run(
         [
@@ -110,7 +131,8 @@ def init_cluster() -> None:
             "-l",
             str(LOG_FILE),
             "start",
-        ]
+        ],
+        env=_server_env(),
     )
     for _ in range(50):
         if is_running():
@@ -144,20 +166,27 @@ def create_database(name: str) -> None:
     )
 
 
-def drop_database(name: str) -> None:
-    _run(
-        [
-            str(PG_BIN / "dropdb"),
-            "--if-exists",
-            "-h",
-            HOST,
-            "-p",
-            str(PORT),
-            "-U",
-            SUPERUSER,
-            name,
-        ]
-    )
+def drop_database(name: str, *, force: bool = False) -> None:
+    """Drop a database. `force` terminates connected sessions first (unattended jobs);
+    the default fails loudly so an interactive caller notices who else is connected."""
+    cmd = [
+        str(PG_BIN / "dropdb"),
+        "--if-exists",
+        "-h",
+        HOST,
+        "-p",
+        str(PORT),
+        "-U",
+        SUPERUSER,
+    ]
+    if force:
+        cmd.append("--force")
+    _run(cmd + [name])
+
+
+def rename_database(old: str, new: str) -> None:
+    """ALTER DATABASE … RENAME. Fails loudly while any session is connected to `old`."""
+    psql("postgres", f'ALTER DATABASE "{old}" RENAME TO "{new}";')
 
 
 def database_exists(name: str) -> bool:

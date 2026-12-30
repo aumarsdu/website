@@ -87,24 +87,13 @@ class SearchFullGoldenTests(unittest.TestCase):
             )
             self.assertEqual(total, query["expected_total"], query["id"])
 
-    def test_pagination_no_duplicates_or_gaps_multi_payload(self) -> None:
-        """Regression for the DISTINCT-granularity defect exposed by the
-        full corpus: q09 (jisi_future_domestic) contains multi-payload
-        records; pages must partition identities exactly."""
+    def test_pagination_no_duplicates_or_gaps(self) -> None:
+        """Regression for the DISTINCT-granularity defect: a source whose
+        records share payload content must still partition identities
+        exactly across pages (no duplicates or gaps). q09
+        (jisi_future_domestic) has 883 records; pagination at 97 must
+        partition them exactly."""
         query = next(q for q in GOLDEN["queries"] if q["id"] == "q09_source_domestic")
-        multi_payload = int(
-            pg_candidate.psql(
-                DB,
-                "SELECT count(*) FROM (SELECT o.source_record_id FROM observations o "
-                "JOIN source_records r ON r.source_record_id = o.source_record_id "
-                "JOIN sources s ON s.source_id = r.source_id "
-                "WHERE s.source_code = 'jisi_future_domestic' "
-                "GROUP BY o.source_record_id HAVING count(*) > 1) d;",
-            ).stdout.strip()
-        )
-        self.assertGreater(
-            multi_payload, 0, "precondition: multi-payload records must exist"
-        )
         seen: list[str] = []
         page = 1
         while True:
@@ -131,19 +120,33 @@ class SearchFullGoldenTests(unittest.TestCase):
         ids = [c["identity_key"] for c in result["cards"]]
         self.assertEqual(len(ids), len(set(ids)))
 
-    def test_multi_payload_records_exist_in_full_corpus(self) -> None:
+    def test_single_snapshot_corpus_shape(self) -> None:
+        """A6 registers one snapshot per source, so every source_record
+        carries exactly one observation (1:1) and no record has multiple
+        payload versions. Payloads stay content-addressable, i.e. distinct
+        payloads are shared across records — which is exactly why search
+        must de-duplicate to one card per identity_key."""
         rows = int(
             pg_candidate.psql(DB, "SELECT count(*) FROM observations;").stdout.strip()
         )
-        payloads_per_record = int(
+        records = int(
+            pg_candidate.psql(DB, "SELECT count(*) FROM source_records;").stdout.strip()
+        )
+        distinct_payloads = int(
+            pg_candidate.psql(
+                DB, "SELECT count(DISTINCT payload_id) FROM observations;"
+            ).stdout.strip()
+        )
+        multi_payload = int(
             pg_candidate.psql(
                 DB,
                 "SELECT count(*) FROM (SELECT source_record_id FROM observations "
                 "GROUP BY source_record_id HAVING count(DISTINCT payload_id) > 1) d;",
             ).stdout.strip()
         )
-        self.assertGreater(rows, 9000)
-        self.assertGreater(payloads_per_record, 0)
+        self.assertEqual(rows, records)
+        self.assertEqual(multi_payload, 0)
+        self.assertLess(distinct_payloads, rows)
 
     def test_per_call_p95_under_budget(self) -> None:
         durations = []

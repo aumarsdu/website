@@ -103,15 +103,21 @@ def main() -> None:
         ).stdout.splitlines()
         if line.strip()
     ]
+    report = json.loads(
+        (SIDE / "evidence" / "full_migration_report.json").read_text(encoding="utf-8")
+    )
+    origin_digest = report["replay_1"]["digest"]
 
     golden = {
-        "frozen_at": "2026-09-28",
+        "frozen_at": str(report["executed_at"])[
+            :10
+        ],  # the rebuild this golden annotates
         "corpus": {
             "database": DB,
             "records": records,
             "observations": observations,
             "sources": sources,
-            "origin": "full migration double replay digest e05ebc98123cee35636d805c19e2318986a367be1ad83ca80d9b0c382205d44e",
+            "origin": f"full migration double replay digest {origin_digest}",
         },
         "semantics": {
             "note": "same filter/sort/pagination semantics as the pilot golden; expected values re-annotated by direct SQL on the full corpus",

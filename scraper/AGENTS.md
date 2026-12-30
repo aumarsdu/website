@@ -47,6 +47,17 @@
 - **链接引用而非拷贝**：课题需要引用共享素材时，**必须使用硬链接 (`os.link`)** 或相对软链接，严禁使用 `shutil.copy` 产生物理重复副本；
 - **批次完成后巡检**：任何抓取或解压任务结束后，必须运行 `python3 tools/dedup_materials_hardlink.py` 执行单版本归一化闭环。
 
+### 2.3.1 硬链接去重豁免区（2026-12-30 Owner 裁决 D2）
+
+铁律针对**素材**。以下对象**永远不参与**硬链接归一化——权威清单是 `tools/dedup_materials_hardlink.py` 的 `EXCLUDE_RELATIVE_DIRS` / `EXCLUDE_SUFFIXES`，本节与该清单须同步维护：
+
+1. **数据库数据目录与数据库类文件**：PostgreSQL 数据目录（候选集群 `db/research_db/goal_20260908_side/candidate_pg/`、旧集群 `data_staging/research_db/postgres_cluster/`、dump 归档 `data_staging/research_db/archives/`），以及任何 `*.sqlite3 / *.sqlite / *.db / *.dump` 文件。它们按页原地写入，共享 inode 会让一个库的写入穿透到另一个库（2026-12-27 周巡检曾把 template0/1/postgres 的 `pg_class` 与两库的 `*_fsm` 合并为同一 inode，12-30 解除并验证）。
+2. **证据封存区**：`db/research_db/goal_20260908_side/candidate_data/`（封存批次与备份；双重放目录必须字节独立）。
+3. **线上快照与回滚目录**：`db/research_db/web_preview/data/`。
+4. **周任务工作区**：`task_runs/research-pipeline/`（按路径原地覆写的目录）。
+
+豁免区合计 < 100 MB，空间代价可忽略。往这些目录写文件一律用「临时文件 + `os.replace`」原子写；发现 `st_nlink > 1` 先解除链接再写。
+
 ### 2.4 唯一源的删除禁令（2026-12-10 新增）
 
 清理冗余时，**唯一源**不得进入任何可删除清单。判定唯一性不看文件名，看**代码有没有硬编码引用它**：
@@ -120,6 +131,7 @@
   python3 /Users/liujunliang/Workspace/knowledge-legacy/scraper/tools/dedup_materials_hardlink.py
   ```
 - **产出**：自动更新 `tools/material_manifest.json`，控制台输出去重总数与节约空间。
+- **豁免区**：数据库数据目录 / 数据库类文件 / 证据封存区 / 线上快照 / 周任务工作区不参与去重，清单见 §2.3.1。
 
 ### 4.3 事实库提取与索引更新
 - `tools/update_indexes.py`：增量同步与更新总索引；

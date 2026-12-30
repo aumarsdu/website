@@ -19,8 +19,8 @@
 
 ```bash
 python3 -B -m unittest discover -s . -p 'test_*.py' -v
-ruff check inventory.py test_inventory.py target_guard.py test_target_guard.py
-ruff format --check inventory.py test_inventory.py target_guard.py test_target_guard.py
+uvx ruff@0.16.8 check inventory.py test_inventory.py target_guard.py test_target_guard.py
+uvx ruff@0.16.8 format --check inventory.py test_inventory.py target_guard.py test_target_guard.py
 pyright --project pyrightconfig.json
 python3 -B target_guard.py --policy target_policy.json --target candidate_data --dry-run
 ```

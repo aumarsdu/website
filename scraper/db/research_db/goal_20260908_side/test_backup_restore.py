@@ -209,6 +209,9 @@ class BackupRestoreTests(unittest.TestCase):
             "committed",
         )
         restored = backup_restore.restore_backup(backup_dir, self.db + "_restored")
+        self.addCleanup(
+            pg_candidate.drop_database, self.db + "_restored"
+        )  # was missing: left a fixture DB behind
         self.assertTrue(restored["counts_reconciled"])
         self.assertEqual(restored["mismatches"], [])
         restored_total = int(

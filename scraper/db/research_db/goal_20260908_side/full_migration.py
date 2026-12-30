@@ -1,21 +1,26 @@
-"""Full-candidate migration (Owner-approved 2026-09-27).
+"""Full-candidate migration (Owner-approved 2026-09-27; mapping v2 2026-12-30).
 
 Pipeline per approved application draft (evidence/full_migration_application_draft.md):
-  registered inputs -> T04-style adaptation (str coercion) -> T08 seal (<=500/batch)
+  registered inputs -> T04-style adaptation (mapping v2) -> T08 seal (<=500/batch)
   -> T09 import (idempotent, committed receipts) -> set-based current-pointer update
-  -> reconciliation + projection consistency + double-replay digest comparison.
+  -> A5 candidate-identity materialization -> reconciliation + projection consistency
+  + double-replay digest comparison.
 
-Authorization: Owner confirmed the application draft ("确认，继续执行").
-Real-target switch and publication remain out of scope (separate authorization).
+Authorization: see AUTHORIZATION. Real-target switch (8790 snapshot swap) is a
+separate step (evidence/switch_runbook.md).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import sys
 import time
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -24,8 +29,17 @@ from stage_validator import validate_and_seal
 
 SIDE = Path(__file__).resolve().parent
 WORKSPACE = SIDE.parent.parent.parent
-REGISTRY = json.loads((SIDE / "source_registry.json").read_text(encoding="utf-8"))
+REGISTRY_PATH = SIDE / "source_registry.json"
 CHUNK = 500
+DERIVATIVE_SOURCES = ("yanqu_ocr", "yinzhi_public", "tabs")
+BEIJING = ZoneInfo("Asia/Shanghai")
+MAPPING_VERSION = "full-v2"
+AUTHORIZATION = (
+    "Owner 2026-12-30『全部按照推荐执行』：体检方案 S9 映射修复后重导双库（D4）；"
+    "同日 D7/S15 重采 HIREP 与集思未来后再次重建（登记册现行输入），"
+    "并把周任务追加导入造成的多快照累积恢复为单快照替换口径；"
+    "首次全量迁移的授权为 Owner 确认申请草案（'确认，继续执行'，2026-09-27）"
+)
 
 
 def sha_file(path: Path) -> str:
@@ -36,39 +50,110 @@ def sha_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def load_registry() -> dict:
+    """Read on every call: the weekly collector re-registers inputs in the same process."""
+    return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+
+
 def source_inputs(source_code: str) -> list[dict]:
-    src = next(s for s in REGISTRY["sources"] if s["source_code"] == source_code)
+    src = next(s for s in load_registry()["sources"] if s["source_code"] == source_code)
     return src["inputs"]
 
 
 FIELDS = {
     "jisi_future_sou_tools": {
-        "title": "name",
-        "instructor": "raw.dTeacherNickName",
-        "institution": "raw.dTeacherSchool",
-        "start_date": "raw.schoolBegins",
-        "duration": "raw.cycle",
+        "title": ("name",),
+        # v2 (2026-12-30): raw.teacherName / raw.teacherSchool are 100% populated;
+        # the former dTeacher* mapping was populated on ~1% / 0% of rows.
+        "instructor": ("raw.teacherName", "raw.dTeacherNickName"),
+        "institution": ("raw.teacherSchool", "raw.dTeacherSchool"),
+        "start_date": ("raw.schoolBegins",),
+        "duration": ("raw.cycle",),
     },
     "jisi_future_domestic": {
-        "title": "name",
-        "instructor": "raw.dTeacherNickName",
-        "institution": "raw.dTeacherSchool",
-        "start_date": "raw.schoolBegins",
-        "duration": "raw.cycle",
+        "title": ("name",),
+        "instructor": ("raw.teacherName", "raw.dTeacherNickName"),
+        "institution": ("raw.teacherSchool", "raw.dTeacherSchool"),
+        "start_date": ("raw.schoolBegins",),
+        "duration": ("raw.cycle",),
     },
     "zhongke": {
-        "title": "title",
-        "category": "category",
-        "instructor": "teacher",
-        "institution": "university",
+        "title": ("title",),
+        "category": ("category",),
+        "instructor": ("teacher",),
+        "institution": ("university",),
+        # v2: raw.startTime (YYYY-MM-DD) is 100% populated but was never mapped.
+        "start_date": ("raw.startTime",),
+        "enrollment_status": ("raw.courseStatus",),
+        "slot_status": ("raw.courseSlotStatus",),
     },
     "hirep": {
-        "title": "title",
-        "category": "category",
-        "instructor": "professor",
-        "institution": "university",
+        "title": ("title",),
+        "category": ("category",),
+        "instructor": ("professor",),
+        "institution": ("university",),
+        # v2 (Owner 2026-12-30: three dates coexist, display takes the first class):
+        # start_date = first class, lecture/research dates kept as their own fields.
+        "start_date": ("first_course_begin_time", "lecture_course_begin_time"),
+        "lecture_start_date": ("lecture_course_begin_time",),
+        "lecture_end_date": ("lecture_course_end_time",),
+        "research_start_date": ("research_course_begin_time",),
+        "research_end_date": ("research_course_end_time",),
+        "enrollment_status": ("raw.detail.enrollmentStatus",),
     },
 }
+DATE_FIELDS = {
+    "start_date",
+    "lecture_start_date",
+    "lecture_end_date",
+    "research_start_date",
+    "research_end_date",
+}
+_ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+_DOTTED_DATE = re.compile(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})$")
+
+
+def normalize_date(value: object) -> str | None:
+    """Calendar date in the supplier's own timezone (UTC+8).
+
+    '2027-02-12T16:00:00.000Z' -> '2027-02-13'; '2026.10.17' -> '2026-10-17'.
+    Anything else is returned stripped; empty input -> None.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if _ISO_UTC.match(text):
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return moment.astimezone(BEIJING).date().isoformat()
+    dotted = _DOTTED_DATE.match(text)
+    if dotted:
+        try:
+            return date(int(dotted[1]), int(dotted[2]), int(dotted[3])).isoformat()
+        except ValueError:
+            return text
+    return text
+
+
+def hirep_enrollment(value: object) -> str | None:
+    """Source rule shared with HIREP/scripts/import_pbl_to_lark_base.py: 1 = 招生中, else 截止."""
+    try:
+        code = int(value)  # type: ignore[arg-type]  # source values are int/str; anything else -> None
+    except (TypeError, ValueError):
+        return None
+    return "招生中" if code == 1 else "截止"
+
+
+def coerce(value: object, target: str, source: str) -> str | None:
+    """Normalize one raw value into a staged string (or None when empty)."""
+    if target in DATE_FIELDS:
+        return normalize_date(value)
+    if target == "enrollment_status" and source == "hirep":
+        return hirep_enrollment(value)
+    if isinstance(value, str):
+        return value if value.strip() else None
+    return str(value)
 
 
 def resolve(record: dict, dotted: str):
@@ -78,6 +163,18 @@ def resolve(record: dict, dotted: str):
             return None
         cur = cur[part]
     return cur
+
+
+def first_value(record: dict, paths: tuple[str, ...]):
+    """First non-empty value among the dotted paths (empty strings never win)."""
+    for dotted in paths:
+        value = resolve(record, dotted)
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        return value
+    return None
 
 
 def iter_structured(source: str):
@@ -118,12 +215,9 @@ def sha_bytes(data: bytes) -> str:
 def iter_yinzhi():
     from yinzhi_segment import segment_file
 
-    result = segment_file(WORKSPACE / "引知/data/archive/public/content.md")
-    lines = (
-        (WORKSPACE / "引知/data/archive/public/content.md")
-        .read_text(encoding="utf-8")
-        .splitlines()
-    )
+    path = WORKSPACE / source_inputs("yinzhi_public")[0]["relative_path"]
+    result = segment_file(path)
+    lines = path.read_text(encoding="utf-8").splitlines()
     for entry in result["entries"]:
         body = lines[entry["content_lines"][0] - 1] if entry["content_lines"] else ""
         yield {
@@ -131,6 +225,54 @@ def iter_yinzhi():
             "title": entry["title"],
             "body_text": body.strip()[:500],
         }
+
+
+def collect_tabs():
+    """Per-page TABS (泰博斯) units; empty upstream pages are reported, not rows."""
+    from tabs_segment import segment_file
+
+    rows, skipped = [], []
+    for entry in source_inputs("tabs"):
+        parsed = segment_file(WORKSPACE / entry["relative_path"])
+        if not parsed["has_content"]:
+            skipped.append(
+                {"relative_path": entry["relative_path"], "role": entry.get("role")}
+            )
+            continue
+        code = parsed["code"] or Path(entry["relative_path"]).stem
+        row = {
+            "id": f"tabs-{code}",
+            "title": parsed["title"],
+            "body_text": parsed["body_text"],
+        }
+        row.update(parsed["fields"])
+        rows.append(row)
+    return rows, skipped
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write via temp file + os.replace so a hardlinked twin never sees an in-place write."""
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as out:
+        out.write(text)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, path)
+
+
+def batch_plan(source: str, rows: list[dict]) -> list[tuple[str, str, list[dict]]]:
+    """(name, batch_id, chunk) per <=500-row batch.
+
+    A batch id carries the crawl date: a later crawl is a new batch (T09 rejects
+    reusing an id with a different manifest digest), while re-importing the same
+    crawl stays a no-op. Derivative sources carry no crawled_at and keep undated ids.
+    """
+    stamps = sorted(str(r["crawled_at"])[:10] for r in rows if r.get("crawled_at"))
+    suffix = f"-{stamps[-1].replace('-', '')}" if stamps else ""
+    return [
+        (f"{source}-{idx:03d}", f"full-{source}-{idx:03d}{suffix}", chunk_rows)
+        for idx, chunk_rows in enumerate(chunks(rows, CHUNK), 1)
+    ]
 
 
 def write_and_seal(
@@ -144,21 +286,24 @@ def write_and_seal(
 ):
     staging = work / name / "staging"
     staging.mkdir(parents=True, exist_ok=True)
-    with open(staging / "records.jsonl", "w", encoding="utf-8") as out:
-        out.writelines(
+    write_text_atomic(
+        staging / "records.jsonl",
+        "".join(
             json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
-        )
+        ),
+    )
     data = (staging / "records.jsonl").read_bytes()
+    captured = sorted(str(r["crawled_at"]) for r in rows if r.get("crawled_at"))
     manifest = {
         "contract_version": "1",
         "batch_id": batch_id,
         "source_code": source,
         "capture_mode": "full" if mode_of(source) == "structured" else mode_of(source),
-        "captured_at": "unknown",
+        "captured_at": captured[-1] if captured else "unknown",
         "observed_order": "unknown",
         "coverage": coverage,
-        "adapter_version": "full-v1",
-        "mapping_version": "full-v1",
+        "adapter_version": MAPPING_VERSION,
+        "mapping_version": MAPPING_VERSION,
         "hash_version": "h1",
         "scope": {"entry": source, "candidate_identities": candidate_identities},
         "input_files": [
@@ -172,9 +317,9 @@ def write_and_seal(
             }
         ],
     }
-    (staging / "manifest.json").write_text(
+    write_text_atomic(
+        staging / "manifest.json",
         json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
     sealed = work / name / "sealed"
     if sealed.exists():
@@ -186,7 +331,11 @@ def write_and_seal(
 
 
 def mode_of(source: str) -> str:
-    return {"yanqu_ocr": "ocr", "yinzhi_public": "archive"}.get(source, "full")
+    return {
+        "yanqu_ocr": "ocr",
+        "yinzhi_public": "archive",
+        "tabs": "archive",
+    }.get(source, "full")
 
 
 def chunks(seq, n):
@@ -206,16 +355,16 @@ def collect_all():
                 rejected += 1
                 continue
             staged = {"id": str(native)}
-            for target, dotted in FIELDS[source].items():
-                v = resolve(row, dotted)
-                if v is None:
+            for target, paths in FIELDS[source].items():
+                raw = first_value(row, paths)
+                if raw is None:
                     continue
-                if isinstance(v, str):
-                    if v.strip():
-                        staged[target] = v
-                else:
-                    staged[target] = str(v)
+                value = coerce(raw, target, source)
+                if value is None:
+                    continue
+                if not isinstance(raw, str):
                     coerced += 1
+                staged[target] = value
             if row.get("crawled_at"):
                 staged["crawled_at"] = row["crawled_at"]
             rows.append(staged)
@@ -224,7 +373,100 @@ def collect_all():
     out["yanqu_ocr"] = {"rows": ya, "coerced": 0, "rejected": 0}
     yz = list(iter_yinzhi())
     out["yinzhi_public"] = {"rows": yz, "coerced": 0, "rejected": 0}
+    tb, tb_skipped = collect_tabs()
+    out["tabs"] = {"rows": tb, "coerced": 0, "rejected": 0, "skipped_empty": tb_skipped}
     return out
+
+
+def database_digest(database: str) -> str:
+    """Replay-comparison digest over observations (identity, payload, order, context)
+    and current-pointer statuses; two databases with the same content share it."""
+    digest_input = pg_candidate.psql(
+        database,
+        "SELECT r.identity_key, p.payload_hash, o.order_key, o.context_key "
+        "FROM observations o "
+        "JOIN content_payloads p ON p.payload_id = o.payload_id "
+        "JOIN source_records r ON r.source_record_id = o.source_record_id "
+        "ORDER BY 1,2,3,4;",
+    ).stdout.splitlines()
+    current_map = pg_candidate.psql(
+        database,
+        "SELECT r.identity_key, c.status FROM source_record_current c "
+        "JOIN source_records r ON r.source_record_id = c.source_record_id "
+        "ORDER BY 1;",
+    ).stdout.splitlines()
+    return hashlib.sha256(
+        (
+            "\n".join(sorted(digest_input)) + "\n" + "\n".join(sorted(current_map))
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def table_counts(database: str) -> dict[str, int]:
+    return {
+        t: int(pg_candidate.psql(database, f"SELECT count(*) FROM {t};").stdout.strip())
+        for t in ("source_records", "observations", "conflicts")
+    }
+
+
+def replay(corpus: dict, replay_index: int) -> dict:
+    """Drop, recreate, migrate and re-import one replay database from sealed batches.
+
+    The A5 candidate-identity layer is a derived table set: it is re-materialized
+    after every rebuild (2026-12-22 rebuild had silently emptied it)."""
+    import shutil
+
+    import importer
+    import run_migrations
+
+    db = f"candidate_full_{replay_index}"
+    pg_candidate.drop_database(db)
+    pg_candidate.create_database(db)
+
+    assert (
+        run_migrations.run(db, SIDE / "migrations", sys.stdout)
+        == run_migrations.EXIT_OK
+    )
+    work = SIDE / "candidate_data" / f"full_migration_{replay_index}"
+    if work.exists():
+        shutil.rmtree(work)
+    receipts = []
+    for source, data in corpus.items():
+        cand = source in DERIVATIVE_SOURCES
+        for name, batch_id, chunk_rows in batch_plan(source, data["rows"]):
+            staging, sealed, verdict = write_and_seal(
+                name, batch_id, source, chunk_rows, "complete", work, cand
+            )
+            if not verdict["sealed"]:
+                raise SystemExit(f"{batch_id} seal failed: {verdict}")
+
+            receipt = importer.import_sealed(staging, sealed, db, max_rows=CHUNK)
+            if receipt["status"] != "committed":
+                raise SystemExit(f"{batch_id} import failed: {receipt}")
+            receipts.append(
+                {
+                    "batch": batch_id,
+                    "rows": len(chunk_rows),
+                    "inserted": receipt["counts"]["inserted_observations"],
+                    "unchanged": receipt["counts"]["unchanged_observations"],
+                }
+            )
+    digest = database_digest(db)
+    import a5_identity_merge
+    import projection
+
+    consistency = projection.rebuild_consistency(db)
+    total_rows = sum(r["rows"] for r in receipts)
+    total_obs = sum(r["inserted"] for r in receipts)
+    return {
+        "digest": digest,
+        "total_rows": total_rows,
+        "total_observations": total_obs,
+        "counts": table_counts(db),
+        "consistency": consistency,
+        "a5_materialization": a5_identity_merge.ensure_materialized(db),
+        "receipts": receipts,
+    }
 
 
 def main() -> int:
@@ -234,92 +476,19 @@ def main() -> int:
     totals = {s: len(d["rows"]) for s, d in corpus.items()}
     print("collected:", json.dumps(totals, ensure_ascii=False))
 
-    results = {}
-    for replay in (1, 2):
-        db = f"candidate_full_{replay}"
-        pg_candidate.drop_database(db)
-        pg_candidate.create_database(db)
-        import run_migrations
-
-        assert (
-            run_migrations.run(db, SIDE / "migrations", __import__("sys").stdout)
-            == run_migrations.EXIT_OK
-        )
-        work = SIDE / "candidate_data" / f"full_migration_{replay}"
-        if work.exists():
-            import shutil
-
-            shutil.rmtree(work)
-        receipts = []
-        for source, data in corpus.items():
-            limit = {"yanqu_ocr": 500, "yinzhi_public": 500}.get(source, 500)
-            for idx, chunk_rows in enumerate(chunks(data["rows"], limit), 1):
-                name = f"{source}-{idx:03d}"
-                batch_id = f"full-{source}-{idx:03d}"
-                cand = source in ("yanqu_ocr", "yinzhi_public")
-                staging, sealed, verdict = write_and_seal(
-                    name, batch_id, source, chunk_rows, "complete", work, cand
-                )
-                if not verdict["sealed"]:
-                    raise SystemExit(f"{batch_id} seal failed: {verdict}")
-                import importer
-
-                receipt = importer.import_sealed(staging, sealed, db, max_rows=500)
-                if receipt["status"] != "committed":
-                    raise SystemExit(f"{batch_id} import failed: {receipt}")
-                receipts.append(
-                    {
-                        "batch": batch_id,
-                        "rows": len(chunk_rows),
-                        "inserted": receipt["counts"]["inserted_observations"],
-                        "unchanged": receipt["counts"]["unchanged_observations"],
-                    }
-                )
-        total_rows = sum(r["rows"] for r in receipts)
-        total_obs = sum(r["inserted"] for r in receipts)
-        digest_input = pg_candidate.psql(
-            db,
-            "SELECT r.identity_key, p.payload_hash, o.order_key, o.context_key "
-            "FROM observations o "
-            "JOIN content_payloads p ON p.payload_id = o.payload_id "
-            "JOIN source_records r ON r.source_record_id = o.source_record_id "
-            "ORDER BY 1,2,3,4;",
-        ).stdout.splitlines()
-        current_map = pg_candidate.psql(
-            db,
-            "SELECT r.identity_key, c.status FROM source_record_current c "
-            "JOIN source_records r ON r.source_record_id = c.source_record_id "
-            "ORDER BY 1;",
-        ).stdout.splitlines()
-        digest = hashlib.sha256(
-            (
-                "\n".join(sorted(digest_input)) + "\n" + "\n".join(sorted(current_map))
-            ).encode("utf-8")
-        ).hexdigest()
-        import projection
-
-        consistency = projection.rebuild_consistency(db)
-        results[db] = {
-            "digest": digest,
-            "total_rows": total_rows,
-            "total_observations": total_obs,
-            "counts": {
-                t: int(
-                    pg_candidate.psql(db, f"SELECT count(*) FROM {t};").stdout.strip()
-                )
-                for t in ("source_records", "observations", "conflicts")
-            },
-            "consistency": consistency,
-            "receipts": receipts,
-        }
+    results = {
+        "candidate_full_1": replay(corpus, 1),
+        "candidate_full_2": replay(corpus, 2),
+    }
+    for db, result in results.items():
         print(
             db,
             "digest:",
-            digest[:16],
+            result["digest"][:16],
             "rows:",
-            total_rows,
+            result["total_rows"],
             "consistent:",
-            consistency["consistent"],
+            result["consistency"]["consistent"],
         )
 
     identical = (
@@ -329,8 +498,9 @@ def main() -> int:
     )
     elapsed = round(time.time() - started, 1)
     report = {
-        "executed_at": "2026-09-27",
-        "authorization": "Owner 确认申请草案（'确认，继续执行'）；执行按草案范围与上限",
+        "executed_at": datetime.now(BEIJING).isoformat(timespec="seconds"),
+        "authorization": AUTHORIZATION,
+        "mapping_version": MAPPING_VERSION,
         "totals_collected": totals,
         "coercions_to_str": {s: d["coerced"] for s, d in corpus.items()},
         "rejected_missing_id": {s: d["rejected"] for s, d in corpus.items()},
@@ -344,9 +514,9 @@ def main() -> int:
         "elapsed_seconds": elapsed,
         "batch_receipts_replay_1": results["candidate_full_1"]["receipts"],
     }
-    (SIDE / "evidence" / "full_migration_report.json").write_text(
+    write_text_atomic(
+        SIDE / "evidence" / "full_migration_report.json",
         json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
     print(
         json.dumps({"identical": identical, "elapsed_s": elapsed}, ensure_ascii=False)
