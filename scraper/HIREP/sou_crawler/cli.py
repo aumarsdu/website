@@ -19,6 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--max-pages", type=int, default=100)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-assets", action="store_true", help="Skip attachment metadata and asset downloads; only produce processed data.")
     parser.add_argument("--entry-url", action="append", help="Override discovery entry URL. Can be supplied multiple times.")
     parser.add_argument(
         "--known-projects",

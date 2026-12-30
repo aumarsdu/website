@@ -41,6 +41,7 @@ class Settings:
     concurrency: int = 2
     max_pages: int = 100
     dry_run: bool = False
+    skip_assets: bool = False
     trust_env: bool = False
     allowed_hosts: set[str] = field(default_factory=lambda: set(DEFAULT_ALLOWED_HOSTS))
     allowed_asset_host_suffixes: set[str] = field(default_factory=lambda: set(DEFAULT_ALLOWED_ASSET_HOST_SUFFIXES))
@@ -117,6 +118,7 @@ def load_settings(args: Any | None = None) -> Settings:
     max_pages = int(getattr(args, "max_pages", 100) if getattr(args, "max_pages", None) is not None else 100)
     user_agent = getattr(args, "user_agent", None) or "AuthorizedResearchCrawler/1.0"
     dry_run = bool(getattr(args, "dry_run", False))
+    skip_assets = bool(getattr(args, "skip_assets", False))
     trust_env = bool(getattr(args, "trust_env", False))
     entry_urls = list(getattr(args, "entry_url", None) or DEFAULT_ENTRY_URLS)
     return Settings(
@@ -129,6 +131,7 @@ def load_settings(args: Any | None = None) -> Settings:
         max_pages=max_pages,
         user_agent=user_agent,
         dry_run=dry_run,
+        skip_assets=skip_assets,
         trust_env=trust_env,
         entry_urls=entry_urls,
     )

@@ -70,8 +70,10 @@ async def _finalize_projects(
     write_sqlite(settings.processed_dir / "projects.sqlite", projects)
 
     refs = _asset_refs(projects)
-    await _fetch_attachment_metadata(settings, refs)
-    manifest = await _download_pbl_assets(settings, projects)
+    manifest: list[dict[str, Any]] = []
+    if not settings.skip_assets:
+        await _fetch_attachment_metadata(settings, refs)
+        manifest = await _download_pbl_assets(settings, projects)
     _write_quality(settings, source_records, projects, refs, manifest, duplicate_list_records=duplicate_records)
     _write_summary(settings, projects, manifest)
     return manifest
